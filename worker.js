@@ -25,14 +25,27 @@ function offer(origin) {
 }
 
 async function rpc(method, params = []) {
-  const r = await fetch(QMS_RPC, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-  });
-  const j = await r.json();
-  if (j.error) throw new Error(j.error.message || "RPC error");
-  return j.result;
+  // The public QMS RPC occasionally returns an empty body (seen 17 and
+  // 21 Dec 2026); retry a few times before giving up.
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const r = await fetch(QMS_RPC, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      const text = await r.text();
+      if (!text) throw new Error("empty response body");
+      const j = JSON.parse(text);
+      if (j.error) throw new Error(j.error.message || "RPC error");
+      return j.result;
+    } catch (e) {
+      lastErr = e;
+      if (attempt < 2) await new Promise((res) => setTimeout(res, 400 * (attempt + 1)));
+    }
+  }
+  throw lastErr;
 }
 
 async function qmsStatus() {
@@ -96,13 +109,15 @@ export default {
       const headers = { "content-type": "application/json" };
       const verify = await (await fetch(`${FACILITATOR}/verify`, { method: "POST", headers, body })).json().catch(() => null);
       if (!verify?.isValid) return json(402, { error: "Payment verification failed" });
+      // Fetch the data BEFORE settling, so a buyer is never charged
+      // when the QMS RPC is down.
+      let data;
+      try { data = await qmsStatus(); }
+      catch (e) { return json(502, { error: `QMS RPC unavailable, payment not settled: ${e.message}` }); }
       const settleRes = await fetch(`${FACILITATOR}/settle`, { method: "POST", headers, body });
       const settlement = await settleRes.json().catch(() => null);
       if (!settleRes.ok || !settlement?.success) return json(502, { error: "Payment settlement failed" });
-      try {
-        const data = await qmsStatus();
-        return json(200, data, { "PAYMENT-RESPONSE": btoa(JSON.stringify(settlement)) });
-      } catch (e) { return json(502, { error: `QMS RPC unavailable: ${e.message}` }); }
+      return json(200, data, { "PAYMENT-RESPONSE": btoa(JSON.stringify(settlement)) });
     }
     return json(404, { error: "Not found" });
   },
